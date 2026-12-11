@@ -18,16 +18,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from atlas_client import AtlasClient  # noqa: E402
-from planner import (  # noqa: E402
+from atlas_client import AtlasClient  # type: ignore[import-not-found]  # noqa: E402
+from planner import (  # type: ignore[import-not-found]  # noqa: E402
     plan_cartesian_waypoints,
     plan_joint_path,
     publish_planned_path,
 )
 
-TRANSIT_SPEED = 0.85
-APPROACH_SPEED = 0.55
-PRE_OFFSET_Z = 0.12
+TRANSIT_SPEED = 1.0
+APPROACH_SPEED = 0.85
+PRE_OFFSETS_Z = (0.09, 0.12)  # Prefer 0.09 m where safe, fallback to 0.12 m
 RELEASE_CLEARANCE_Z = 0.004  # 4 mm above resting center (max safe dropHeight is 45 mm)
 MAX_GRASP_ATTEMPTS = 3
 
@@ -86,21 +86,41 @@ def run_mission(client: AtlasClient) -> bool:
         if not open_init.get("ok"):
             raise RuntimeError(f"Failed to open gripper initially: {open_init.get('message')}")
 
-    # --- Phase B: Approach and Pick ---
-    pre_grasp_pos = [obj_pos[0], obj_pos[1], obj_pos[2] + PRE_OFFSET_Z]
+    # --- Phase B: Approach and Pick (adaptive pre-grasp clearance) ---
     yaw_candidates = [obj_yaw, 0.0, obj_yaw + math.pi / 2.0, obj_yaw - math.pi / 2.0]
+    pick_plan = None
+    descent_plan = None
+    pre_grasp_offset = PRE_OFFSETS_Z[0]
+    for offset_z in PRE_OFFSETS_Z:
+        pre_grasp_pos = [obj_pos[0], obj_pos[1], obj_pos[2] + offset_z]
+        cand_pick = plan_joint_path(
+            client,
+            current_joints,
+            pre_grasp_pos,
+            obj_yaw,
+            env,
+            robot_spec,
+            yaw_candidates=yaw_candidates,
+        )
+        if cand_pick is None:
+            continue
+        cand_descent = plan_cartesian_waypoints(
+            client,
+            cand_pick.joints_list[-1],
+            [
+                [obj_pos[0], obj_pos[1], obj_pos[2] + offset_z * 0.5],
+                [obj_pos[0], obj_pos[1], obj_pos[2]],
+            ],
+            cand_pick.used_yaw,
+        )
+        if cand_descent is not None:
+            pick_plan = cand_pick
+            descent_plan = cand_descent
+            pre_grasp_offset = offset_z
+            break
 
-    pick_plan = plan_joint_path(
-        client,
-        current_joints,
-        pre_grasp_pos,
-        obj_yaw,
-        env,
-        robot_spec,
-        yaw_candidates=yaw_candidates,
-    )
-    if pick_plan is None:
-        raise RuntimeError(f"Could not plan collision-free path to pre-grasp {pre_grasp_pos}")
+    if pick_plan is None or descent_plan is None:
+        raise RuntimeError(f"Could not plan collision-free pick sequence for {target_id}")
 
     grasp_yaw = pick_plan.used_yaw
     publish_planned_path(client, pick_plan.joints_list)
@@ -108,13 +128,6 @@ def run_mission(client: AtlasClient) -> bool:
         client, pick_plan.joints_list, TRANSIT_SPEED, "Approach to pre-grasp"
     )
 
-    descent_pts = [
-        [obj_pos[0], obj_pos[1], obj_pos[2] + 0.06],
-        [obj_pos[0], obj_pos[1], obj_pos[2]],
-    ]
-    descent_plan = plan_cartesian_waypoints(client, current_joints, descent_pts, grasp_yaw)
-    if descent_plan is None:
-        raise RuntimeError("Failed to prevalidate vertical descent to grasp pose.")
     descent_wps, descent_clr = descent_plan
     current_joints = _execute_joint_trajectory(
         client, descent_wps, APPROACH_SPEED, "Vertical grasp descent"
@@ -155,11 +168,22 @@ def run_mission(client: AtlasClient) -> bool:
     grasp_offset_world = [float(tcp_pos[i]) - true_obj_pos[i] for i in range(3)]
 
     # --- Phase E: Lift and Transport (loaded collision state active) ---
-    lift_pts = [
-        [tcp_pos[0], tcp_pos[1], tcp_pos[2] + 0.06],
-        [tcp_pos[0], tcp_pos[1], tcp_pos[2] + PRE_OFFSET_Z],
-    ]
-    lift_plan = plan_cartesian_waypoints(client, current_joints, lift_pts, grasp_yaw)
+    lift_plan = None
+    lift_offset = pre_grasp_offset
+    for offset_z in PRE_OFFSETS_Z:
+        cand_lift = plan_cartesian_waypoints(
+            client,
+            current_joints,
+            [
+                [tcp_pos[0], tcp_pos[1], tcp_pos[2] + offset_z * 0.5],
+                [tcp_pos[0], tcp_pos[1], tcp_pos[2] + offset_z],
+            ],
+            grasp_yaw,
+        )
+        if cand_lift is not None:
+            lift_plan = cand_lift
+            lift_offset = offset_z
+            break
     if lift_plan is None:
         raise RuntimeError("Failed to prevalidate loaded lift trajectory.")
     lift_wps, lift_clr = lift_plan
@@ -173,47 +197,72 @@ def run_mission(client: AtlasClient) -> bool:
     resting_center_z = surface_z + obj_height / 2.0
     target_release_obj_pos = [dest_pos[0], dest_pos[1], resting_center_z + RELEASE_CLEARANCE_Z]
 
-    # Plan transport keeping grasp_yaw preferred (or compensating offset if yaw changes)
+    # Plan transport with adaptive pre-place clearance (0.09 m preferred, 0.12 m fallback)
     place_yaw_candidates = [grasp_yaw, 0.0, grasp_yaw + math.pi / 2.0, grasp_yaw - math.pi / 2.0]
-    nominal_pre_place = [
-        target_release_obj_pos[0] + grasp_offset_world[0],
-        target_release_obj_pos[1] + grasp_offset_world[1],
-        target_release_obj_pos[2] + grasp_offset_world[2] + PRE_OFFSET_Z,
-    ]
-    carry_plan = plan_joint_path(
-        client,
-        current_joints,
-        nominal_pre_place,
-        grasp_yaw,
-        env,
-        robot_spec,
-        yaw_candidates=place_yaw_candidates,
-    )
-    if carry_plan is None:
-        raise RuntimeError(f"Could not plan collision-free carry path to {nominal_pre_place}")
+    carry_plan = None
+    place_descent_plan = None
+    place_tcp = None
+    place_yaw = grasp_yaw
+    pre_place_offset = PRE_OFFSETS_Z[0]
 
-    place_yaw = carry_plan.used_yaw
-    rotated_offset = _rotate_xy(grasp_offset_world, place_yaw - grasp_yaw)
-    place_tcp = [
-        target_release_obj_pos[0] + rotated_offset[0],
-        target_release_obj_pos[1] + rotated_offset[1],
-        target_release_obj_pos[2] + rotated_offset[2],
-    ]
-
-    # If place_yaw changed relative to grasp_yaw, adjust pre-place XY to match rotated offset
-    if abs(place_yaw - grasp_yaw) > 1e-4:
-        adj_pre_place = [place_tcp[0], place_tcp[1], place_tcp[2] + PRE_OFFSET_Z]
-        carry_plan_adj = plan_joint_path(
+    for offset_z in PRE_OFFSETS_Z:
+        nominal_pre_place = [
+            target_release_obj_pos[0] + grasp_offset_world[0],
+            target_release_obj_pos[1] + grasp_offset_world[1],
+            target_release_obj_pos[2] + grasp_offset_world[2] + offset_z,
+        ]
+        cand_carry = plan_joint_path(
             client,
             current_joints,
-            adj_pre_place,
-            place_yaw,
+            nominal_pre_place,
+            grasp_yaw,
             env,
             robot_spec,
-            yaw_candidates=[place_yaw],
+            yaw_candidates=place_yaw_candidates,
         )
-        if carry_plan_adj is not None:
-            carry_plan = carry_plan_adj
+        if cand_carry is None:
+            continue
+
+        cand_yaw = cand_carry.used_yaw
+        rotated_offset = _rotate_xy(grasp_offset_world, cand_yaw - grasp_yaw)
+        cand_place_tcp = [
+            target_release_obj_pos[0] + rotated_offset[0],
+            target_release_obj_pos[1] + rotated_offset[1],
+            target_release_obj_pos[2] + rotated_offset[2],
+        ]
+        if abs(cand_yaw - grasp_yaw) > 1e-4:
+            adj_pre_place = [cand_place_tcp[0], cand_place_tcp[1], cand_place_tcp[2] + offset_z]
+            cand_carry_adj = plan_joint_path(
+                client,
+                current_joints,
+                adj_pre_place,
+                cand_yaw,
+                env,
+                robot_spec,
+                yaw_candidates=[cand_yaw],
+            )
+            if cand_carry_adj is not None:
+                cand_carry = cand_carry_adj
+
+        cand_place_descent = plan_cartesian_waypoints(
+            client,
+            cand_carry.joints_list[-1],
+            [
+                [cand_place_tcp[0], cand_place_tcp[1], cand_place_tcp[2] + offset_z * 0.5],
+                [cand_place_tcp[0], cand_place_tcp[1], cand_place_tcp[2]],
+            ],
+            cand_yaw,
+        )
+        if cand_place_descent is not None:
+            carry_plan = cand_carry
+            place_descent_plan = cand_place_descent
+            place_tcp = cand_place_tcp
+            place_yaw = cand_yaw
+            pre_place_offset = offset_z
+            break
+
+    if carry_plan is None or place_descent_plan is None or place_tcp is None:
+        raise RuntimeError(f"Could not plan collision-free carry/place sequence to {dest_pos}")
 
     publish_planned_path(client, carry_plan.joints_list)
     current_joints = _execute_joint_trajectory(
@@ -221,15 +270,6 @@ def run_mission(client: AtlasClient) -> bool:
     )
 
     # --- Phase F: Placement ---
-    place_descent_pts = [
-        [place_tcp[0], place_tcp[1], place_tcp[2] + 0.06],
-        [place_tcp[0], place_tcp[1], place_tcp[2]],
-    ]
-    place_descent_plan = plan_cartesian_waypoints(
-        client, current_joints, place_descent_pts, place_yaw
-    )
-    if place_descent_plan is None:
-        raise RuntimeError("Failed to prevalidate loaded placement descent.")
     place_descent_wps, place_descent_clr = place_descent_plan
     current_joints = _execute_joint_trajectory(
         client, place_descent_wps, APPROACH_SPEED, "Vertical placement descent"
@@ -257,7 +297,7 @@ def run_mission(client: AtlasClient) -> bool:
         raise RuntimeError("Object still held after open_gripper().")
 
     # Unloaded retraction
-    retract_pts = [[place_tcp[0], place_tcp[1], place_tcp[2] + PRE_OFFSET_Z]]
+    retract_pts = [[place_tcp[0], place_tcp[1], place_tcp[2] + pre_place_offset]]
     retract_plan = plan_cartesian_waypoints(client, current_joints, retract_pts, place_yaw)
     if retract_plan is not None:
         retract_wps, retract_clr = retract_plan

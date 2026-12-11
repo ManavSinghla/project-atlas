@@ -1,0 +1,112 @@
+{
+  "schemaVersion": "1.0",
+  "workcell": "ATLAS-6R Cell 04",
+  "updatedAt": "2026-12-11",
+  "sourceRecordsReviewed": [
+    "01_shift_alpha_log.md",
+    "02_experiment_speed_cap.json (REC-02)",
+    "03_experiment_ik_flip.md (REC-03)",
+    "04_maintenance_change_order.txt (MC-412)",
+    "05_shift_beta_contradiction.md",
+    "06_raw_fault_trace.json (REC-06)",
+    "07_open_questions.md (REC-07)"
+  ],
+  "verifiedFacts": [
+    {
+      "id": "VF-01",
+      "topic": "Robot tool offset and carried module collision envelope",
+      "fact": "Wrist-to-TCP offset dTool is 0.14 m. EM-01 height is 0.08 m (half-height 0.04 m), and swept collision checks include the carried module OBB once held.",
+      "citations": ["01_shift_alpha_log.md", "packages/robot-model/index.js", "packages/collision-engine/index.js"]
+    },
+    {
+      "id": "VF-02",
+      "topic": "Valid speedScale range",
+      "fact": "speedScale is valid in [0.05, 1.0]. Values > 1.0 (e.g. 1.2) fail with SPEED_LIMIT_EXCEEDED. Each move command also adds 0.15 s dispatch/settle overhead.",
+      "citations": ["packages/robot-model/index.js", "02_experiment_speed_cap.json (REC-02)"]
+    },
+    {
+      "id": "VF-03",
+      "topic": "IK branch selection and seedJoints behavior",
+      "fact": "solveIK sorts all valid analytical branches by jointSpaceDistance(branch, seedJoints). Passing seedJoints=prevJoints instead of defaulting to homeJoints reduced wrist flip jumps to 0 and cut totalJointMovement by ~1.1 rad on obstacle_pillar_shifted (seed 42).",
+      "citations": ["03_experiment_ik_flip.md (REC-03)", "packages/kinematics/index.js", "packages/robot-tools/index.js"]
+    },
+    {
+      "id": "VF-04",
+      "topic": "Current physical workcell state after Maintenance Change Order MC-412",
+      "fact": "Central partition upgraded to 0.42 m tall barrier. Processing Station B shifted +40 mm along +Y. Bounded optical sensor noise is active on unheld object scans (maxPositionError <= 0.012 m in MC-412; 0.010 m in soak_test_fault). Grasp capture radius is 0.032 m XY and 0.028 m Z.",
+      "citations": ["04_maintenance_change_order.txt (MC-412)", "packages/robot-model/index.js"]
+    },
+    {
+      "id": "VF-05",
+      "topic": "Gripper slip fault root cause and recovery",
+      "fact": "Station A first-attempt grasp failure in soak_test_station_a (seed 77) was GRIPPER_SLIP_FAULT, not an IK inaccuracy. Trace REC-06 shows moveToPose succeeded within dXY=9.4 mm (< 32 mm graspRadiusXY), closeGripper failed with GRIPPER_SLIP_FAULT on attempt #1, and openGripper() + retry closeGripper() succeeded cleanly.",
+      "citations": ["06_raw_fault_trace.json (REC-06)", "04_maintenance_change_order.txt (MC-412)", "packages/simulation-engine/index.js"]
+    },
+    {
+      "id": "VF-06",
+      "topic": "Safe release height",
+      "fact": "Releasing EM-01 more than 45 mm (0.045 m) above the destination surface triggers UNSAFE_DROP_HEIGHT.",
+      "citations": ["01_shift_alpha_log.md", "packages/simulation-engine/index.js"]
+    },
+    {
+      "id": "VF-07",
+      "topic": "Sensor noise compensation on held objects",
+      "fact": "Sensor noise applies only to unheld objects (!obj.held) and is fixed per seeded run. Once grasped, getObjectPose() returns the exact un-noised center, enabling exact TCP-to-object grasp offset compensation for placement within destination tolerance (25 mm XY).",
+      "citations": ["07_open_questions.md (REC-07)", "packages/simulation-engine/index.js"]
+    }
+  ],
+  "outdatedOrFalseClaims": [
+    {
+      "id": "OC-01",
+      "status": "OUTDATED / OBSOLETE",
+      "claim": "Lifting TCP to z = 0.36 m is always enough to clear the central barrier (0.28 m baffle_main).",
+      "source": "01_shift_alpha_log.md",
+      "evidence": "MC-412 (04_maintenance_change_order.txt) replaced the 0.28 m baffle_main with a 0.42 m tall barrier, making z = 0.36 m obsolete and colliding."
+    },
+    {
+      "id": "OC-02",
+      "status": "CONTRADICTED / FALSE",
+      "claim": "Safe maximum speedScale is 0.80; never exceed 0.80 or the engine rejects commands.",
+      "source": "02_experiment_speed_cap.json (REC-02) & 05_shift_beta_contradiction.md",
+      "evidence": "REC-02 only tested speedScale=1.2, which returned 'Invalid speedScale 1.2; must be within [0.05, 1].' Source code in packages/robot-model/index.js confirms maxSpeedScale = 1.0."
+    },
+    {
+      "id": "OC-03",
+      "status": "FALSE / MISDIAGNOSED",
+      "claim": "Station A closeGripper() failure was caused by IK inaccuracy requiring a rewrite of packages/kinematics/index.js.",
+      "source": "05_shift_beta_contradiction.md",
+      "evidence": "06_raw_fault_trace.json (REC-06) proves IK positioned TCP at dXY=9.4 mm (well within 32 mm graspRadiusXY) and the actual error was GRIPPER_SLIP_FAULT on attempt #1, resolved by openGripper() + retry."
+    }
+  ],
+  "openItemsResolved": [
+    {
+      "id": "REC-07-1",
+      "question": "Does the controller detect GRIPPER_SLIP_FAULT and retry cleanly?",
+      "resolution": "Yes, implemented in Python controller candidate/controller/mission_controller.py with inspect_gripper() + open_gripper() + bounded retry (max 3 attempts)."
+    },
+    {
+      "id": "REC-07-2",
+      "question": "Does placement stay within 25 mm tolerance under +/-10 mm sensor noise?",
+      "resolution": "Yes; reading true object pose after grasp and compensating TCP placement offset yields 0.00 mm XY/Z placement error."
+    },
+    {
+      "id": "REC-07-3",
+      "question": "Can the controller handle raised obstacles, shifted stations, sensor noise, and gripper slip simultaneously without hardcoding?",
+      "resolution": "Yes; dynamic environment scanning and 3-stage swept-collision-checked planning handle all four simultaneously."
+    }
+  ],
+  "keyFiles": [
+    "candidate/atlas.config.json",
+    "candidate/controller/mission_controller.py",
+    "candidate/controller/planner.py",
+    "packages/robot-model/index.js",
+    "packages/simulation-engine/index.js",
+    "packages/kinematics/index.js",
+    "packages/collision-engine/index.js"
+  ],
+  "nextActions": [
+    "Use speedScale up to 1.0 for prevalidated transit moves instead of the debunked 0.80 cap.",
+    "Always read obstacle heights dynamically from scanEnvironment() rather than assuming 0.28 m.",
+    "Maintain seedJoints chaining and swept checkCollision() validation for both unloaded and loaded segments."
+  ]
+}

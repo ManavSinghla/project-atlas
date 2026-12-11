@@ -35,17 +35,21 @@ def joint_l2_distance(q1: Sequence[float], q2: Sequence[float]) -> float:
 def estimate_trajectory_cost(
     waypoints: Sequence[Sequence[float]],
     robot_spec: Dict[str, Any],
+    speed_scale: float = 1.0,
 ) -> float:
-    """Estimate deterministic execution cost (motion time + command overhead)."""
+    """Estimate deterministic execution cost (simTime + weighted joint travel)."""
     if len(waypoints) < 2:
         return 0.0
     max_vels = [float(j["maxVelocity"]) for j in robot_spec["joints"]]
     overhead = float(robot_spec.get("timing", {}).get("moveCommandOverhead", 0.15))
-    total = 0.0
+    scale = max(0.05, min(1.0, float(speed_scale)))
+    total_time = 0.0
+    total_joint = 0.0
     for a, b in zip(waypoints[:-1], waypoints[1:]):
-        seg_time = max(abs(x - y) / v for x, y, v in zip(a, b, max_vels))
-        total += seg_time + overhead
-    return total
+        seg_time = max(abs(x - y) / (v * scale) for x, y, v in zip(a, b, max_vels))
+        total_time += seg_time + overhead
+        total_joint += sum(abs(x - y) for x, y in zip(a, b))
+    return total_time + 0.05 * total_joint
 
 
 def is_static_valid(client: Any, joints: Sequence[float]) -> Tuple[bool, float]:
@@ -136,20 +140,20 @@ def shortcut_path(
     return pruned, (min_clr if min_clr != float("inf") else 0.0)
 
 
-def _obstacle_footprint(obs: Dict[str, Any]) -> Tuple[float, float, float, float, float, float]:
-    """Return (ox, oy, oz, hx, hy, z_top) conservatively accounting for yaw."""
+def _obstacle_footprint(obs: Dict[str, Any]) -> Tuple[float, float, float, float, float, float, float]:
+    """Return (ox, oy, oz, hx, hy, z_bottom, z_top) conservatively accounting for yaw."""
     ox, oy, oz = [float(v) for v in obs["position"]]
     if obs.get("type") == "cylinder":
         r = float(obs["radius"])
         h = float(obs["height"])
-        return ox, oy, oz, r, r, oz + 0.5 * h
+        return ox, oy, oz, r, r, oz - 0.5 * h, oz + 0.5 * h
     sx, sy, sz = [float(v) for v in obs["size"]]
     yaw = float(obs.get("yaw", 0.0))
     c = abs(math.cos(yaw))
     s = abs(math.sin(yaw))
     hx = 0.5 * (sx * c + sy * s)
     hy = 0.5 * (sx * s + sy * c)
-    return ox, oy, oz, hx, hy, oz + 0.5 * sz
+    return ox, oy, oz, hx, hy, oz - 0.5 * sz, oz + 0.5 * sz
 
 
 def _in_workspace_and_reach(
@@ -190,17 +194,30 @@ def _generate_via_candidates(
     base_z = max(sz, gz, 0.24)
 
     footprints = [_obstacle_footprint(o) for o in obstacles]
-    max_obs_top = max((fp[5] for fp in footprints), default=0.0)
+    max_obs_top = max((fp[6] for fp in footprints), default=0.0)
 
     single_vias: List[List[float]] = []
 
-    # 1. Overhead clearances above obstacles
-    for extra in (0.14, 0.22, 0.30):
+    # 1. Mid-height corridor candidates (between lower obstacles and overhead ducts)
+    lower_tops = [fp[6] for fp in footprints if fp[6] < 0.45]
+    upper_bottoms = [fp[5] for fp in footprints if fp[5] > 0.45]
+    if lower_tops and upper_bottoms:
+        gap_lo = max(lower_tops)
+        gap_hi = min(upper_bottoms)
+        if gap_hi - gap_lo >= 0.14:
+            z_mid = 0.5 * (gap_lo + gap_hi)
+            for z_cand in (gap_lo + 0.13, z_mid, gap_lo + 0.17):
+                if z_cand < gap_hi - 0.08:
+                    single_vias.append([mx, my, z_cand])
+                    single_vias.append([0.42, my, z_cand])
+
+    # 2. Overhead clearances above obstacles
+    for extra in (0.13, 0.16, 0.22, 0.30):
         z_over = max(base_z, max_obs_top + extra)
         single_vias.append([mx, my, z_over])
         single_vias.append([0.38, my, z_over])
 
-    # 2. Inner & outer radial arcs at mid-angle
+    # 3. Inner & outer radial arcs at mid-angle
     ang_s = math.atan2(sy, sx)
     ang_g = math.atan2(gy, gx)
     ang_mid = math.atan2(math.sin(ang_s) + math.sin(ang_g), math.cos(ang_s) + math.cos(ang_g))
@@ -208,8 +225,8 @@ def _generate_via_candidates(
         for r in (0.24, 0.32, 0.54, 0.62, 0.68):
             single_vias.append([r * math.cos(ang_mid), r * math.sin(ang_mid), z_arc])
 
-    # 3. Lateral / radial detours around each obstacle footprint
-    for ox, oy, _, hx, hy, z_top in footprints:
+    # 4. Lateral / radial detours around each obstacle footprint
+    for ox, oy, _, hx, hy, _, z_top in footprints:
         for margin in (0.15, 0.22, 0.30):
             for z_detour in (base_z, min(z_top + 0.14, workspace["zMax"] - 0.08)):
                 single_vias.append([ox + hx + margin, oy, z_detour])
@@ -462,10 +479,21 @@ def plan_cartesian_waypoints(
     yaw: float,
 ) -> Optional[Tuple[List[List[float]], float]]:
     """
-    Solve continuous IK along a sequence of Cartesian points (e.g., vertical
-    descent/lift) and prevalidate every swept joint segment.
+    Solve continuous IK along Cartesian points and prevalidate every swept segment.
+    Tries a single direct swept move to the final point first (saving 0.15s overhead)
+    and falls back to the full intermediate sequence if needed.
     """
-    q_cur = [float(v) for v in start_joints]
+    start_q = [float(v) for v in start_joints]
+    if len(cartesian_points) > 1:
+        end_branches = solve_valid_ik_branches(
+            client, cartesian_points[-1], yaw, start_q, yaw_candidates=[yaw], max_branches=2
+        )
+        for end_q, _, _ in end_branches:
+            ok, seg_clr = is_segment_valid(client, start_q, end_q)
+            if ok:
+                return [start_q, end_q], seg_clr
+
+    q_cur = start_q
     waypoints: List[List[float]] = [q_cur]
     min_clr = float("inf")
 
