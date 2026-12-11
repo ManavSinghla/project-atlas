@@ -1,0 +1,76 @@
+{
+  "id": "custom_multi_obstacle",
+  "name": "Custom — Inner Rack & Offset Tall Column",
+  "level": 1,
+  "description": "Combines a rotated inner equipment rack, an offset tall sensor column, shifted stations, and a rotated EM-01 module.",
+  "workspace": {
+    "xMin": -0.75,
+    "xMax": 0.85,
+    "yMin": -0.80,
+    "yMax": 0.80,
+    "zMin": 0.0,
+    "zMax": 1.15
+  },
+  "initialJoints": [0, 0, 0, 0, 1.5707963267948966, 0],
+  "platforms": [
+    {
+      "id": "source_station",
+      "label": "Source Station A",
+      "role": "source",
+      "position": [0.48, -0.36, 0.02],
+      "size": [0.18, 0.18, 0.04],
+      "yaw": 0
+    },
+    {
+      "id": "destination_station",
+      "label": "Processing Station B",
+      "role": "destination",
+      "position": [0.45, 0.36, 0.02],
+      "size": [0.18, 0.18, 0.04],
+      "yaw": 0
+    }
+  ],
+  "objects": [
+    {
+      "id": "EM-01",
+      "name": "Energy Module 01",
+      "position": [0.48, -0.36, 0.08],
+      "yaw": -0.6,
+      "size": [0.07, 0.07, 0.08]
+    }
+  ],
+  "destination": {
+    "id": "destination_station",
+    "targetObjectId": "EM-01",
+    "position": [0.45, 0.36, 0.08],
+    "surfaceZ": 0.04,
+    "tolerance": 0.025,
+    "zTolerance": 0.012,
+    "yawTolerance": null
+  },
+  "obstacles": [
+    {
+      "id": "inner_rack_rotated",
+      "type": "box",
+      "position": [0.27, 0.0, 0.24],
+      "size": [0.16, 0.14, 0.48],
+      "yaw": 0.25
+    },
+    {
+      "id": "offset_tall_column",
+      "type": "cylinder",
+      "position": [0.54, 0.06, 0.44],
+      "radius": 0.068,
+      "height": 0.88
+    }
+  ],
+  "sensorNoise": {
+    "enabled": false,
+    "maxPositionError": 0,
+    "maxYawError": 0
+  },
+  "faultInjection": {
+    "enabled": false,
+    "gripperSlipAttempts": 0
+  }
+}
